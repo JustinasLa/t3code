@@ -3295,6 +3295,44 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     }),
   );
 
+  it.effect("matches a same-repo PR when the remote URL still names a previous owner", () =>
+    Effect.sync(() => {
+      // origin is https://github.com/old-owner/repo; GitHub lists the PR under the current owner.
+      const headContext = {
+        headBranch: "feature/transferred",
+        headRepositoryNameWithOwner: "old-owner/repo",
+        headRepositoryOwnerLogin: "old-owner",
+        isCrossRepository: false,
+      };
+      const pullRequest = {
+        number: 18,
+        title: "Transferred",
+        url: "https://github.com/new-owner/repo/pull/18",
+        baseRefName: "main",
+        headRefName: "feature/transferred",
+        state: "open" as const,
+        updatedAt: Option.none(),
+        isCrossRepository: false,
+        headRepositoryNameWithOwner: "new-owner/repo",
+        headRepositoryOwnerLogin: "new-owner",
+      };
+
+      expect(GitManager.matchesBranchHeadContext(pullRequest, headContext)).toBe(true);
+      // A fork can reuse the branch name, so its PR is not this branch's.
+      expect(
+        GitManager.matchesBranchHeadContext(
+          {
+            ...pullRequest,
+            isCrossRepository: true,
+            headRepositoryNameWithOwner: "someone/repo",
+            headRepositoryOwnerLogin: "someone",
+          },
+          headContext,
+        ),
+      ).toBe(false);
+    }),
+  );
+
   it.effect("accepts fork PR metadata when origin is the fork checkout remote", () =>
     Effect.sync(() => {
       const headContext = {
