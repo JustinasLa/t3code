@@ -598,19 +598,14 @@ export function matchesBranchHeadContext(
   const expectedHead = resolveExpectedHeadIdentity(headContext);
   const pullRequestHead = resolvePullRequestHeadIdentity(pr);
   // A same-repo PR's head is the repository the host listed it from; the remote URL may
-  // still carry that repository's name from before a rename.
-  const isSameRepository = !headContext.isCrossRepository && pr.isCrossRepository === false;
+  // still carry that repository's name or owner from before a rename or transfer.
+  if (!headContext.isCrossRepository && pr.isCrossRepository === false) {
+    return true;
+  }
 
-  if (expectedHead.repositoryNameWithOwner) {
-    if (pullRequestHead.repositoryNameWithOwner && !isSameRepository) {
-      if (expectedHead.repositoryNameWithOwner !== pullRequestHead.repositoryNameWithOwner) {
-        return false;
-      }
-    }
-    if (expectedHead.ownerLogin && pullRequestHead.ownerLogin) {
-      if (expectedHead.ownerLogin !== pullRequestHead.ownerLogin) {
-        return false;
-      }
+  if (expectedHead.repositoryNameWithOwner && pullRequestHead.repositoryNameWithOwner) {
+    if (expectedHead.repositoryNameWithOwner !== pullRequestHead.repositoryNameWithOwner) {
+      return false;
     }
   }
 
