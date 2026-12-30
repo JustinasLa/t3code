@@ -11969,6 +11969,43 @@ describe("ClaudeAdapter background tasks, wakes, ScheduleWakeup, Monitor, Stop &
       }).pipe(Effect.provide(layerAdapterTest)),
   );
 
+  it.effect.each([
+    { platform: "win32", stop: false, held: true, status: "failed" },
+    { platform: "win32", stop: true, held: false, status: "interrupted" },
+    { platform: "linux", stop: false, held: false, status: "failed" },
+  ] as const)(
+    "holds a session-end exit open for restart recovery on $platform (stopped: $stop)",
+    ({ platform, stop, held, status }) =>
+      Effect.gen(function* () {
+        const h = yield* makeClaudeHarness().pipe(
+          Effect.provideService(HostProcess.Platform, platform),
+        );
+        yield* h.startTurn("Render the video.");
+        yield* h.claude.emitAndWait(F.init());
+        yield* h.claude.failProcess(
+          0,
+          new ClaudeAdapter.ClaudeAgentSdkQueryRunnerError({
+            method: "fromAsyncIterable",
+            cause: Object.assign(new Error("Claude Code process exited with code 3221225786"), {
+              exitCode: 0xc000013a,
+            }),
+          }),
+        );
+        if (stop) {
+          yield* h.runtime.interruptTurn({
+            providerThread: h.providerThread,
+            providerTurnId: h.lastProviderTurn().id,
+          });
+        }
+        if (held) {
+          yield* TestClock.adjust("7 seconds");
+          assert.lengthOf(h.harness.terminals(), 0);
+          yield* TestClock.adjust("1 second");
+        }
+        assert.equal((yield* h.awaitTerminal(1)).status, status);
+      }).pipe(Effect.provide(layerAdapterTest)),
+  );
+
   // regression: #16897 completed-without-started fails; started-then-completed waits for result
   it.effect(
     "fails a prompt completed without starting, and keeps a started prompt running until result",
