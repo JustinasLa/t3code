@@ -1090,6 +1090,20 @@ function claudeProcessExit(
     : undefined;
 }
 
+// STATUS_CONTROL_C_EXIT: how Windows ends console processes at sign-out and shutdown.
+const WINDOWS_SESSION_END_EXIT_CODE = 0xc000013a;
+// Outlasts a sign-out, but stays under the 10 s a new turn waits for an exited process.
+const WINDOWS_SESSION_END_GRACE = "8 seconds";
+
+function isWindowsSessionEndExit(cause: Cause.Cause<ClaudeAgentSdkQueryRunnerError>): boolean {
+  const error = Cause.squash(cause);
+  const sdkError = isClaudeAgentSdkQueryRunnerError(error) ? error.cause : error;
+  return (
+    Predicate.hasProperty(sdkError, "exitCode") &&
+    sdkError.exitCode === WINDOWS_SESSION_END_EXIT_CODE
+  );
+}
+
 /** The quota refusal in a launch command's stderr, with the soonest reset still ahead of `now`. */
 function claudeLaunchQuotaRefusal(
   stderr: string,
@@ -6756,6 +6770,7 @@ interface ClaudeLiveQueryContext {
   resumesAtThinking: boolean;
   permissionMode: PermissionMode;
   stopping: boolean;
+  readonly stopRequested: Deferred.Deferred<void>;
   // A turn that had not attached when the CLI exited fails its start with this cause.
   exitCause: Cause.Cause<ClaudeAgentSdkQueryRunnerError> | undefined;
   readonly subagentsFromEarlierProcesses: ReadonlySet<ActiveClaudeSubagent>;
@@ -8212,7 +8227,9 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
         };
         const markQueryStopping = (query: ClaudeLiveQueryContext) => {
           query.stopping = true;
-          return releaseBackgroundWaits(query);
+          return Deferred.succeed(query.stopRequested, undefined).pipe(
+            Effect.andThen(releaseBackgroundWaits(query)),
+          );
         };
         const trackBackgroundWaits = (live: ClaudeLiveQueryContext, message: SDKMessage) => {
           const waits = live.openBackgroundWaits;
@@ -17735,6 +17752,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             resumesAtThinking: false,
             permissionMode: queryOptions.permissionMode,
             stopping: false,
+            stopRequested: yield* Deferred.make<void>(),
             exitCause: undefined,
             streamEnded: false,
             handedOffSubagents: new Set(),
@@ -17951,6 +17969,17 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               context.streamEnded = true;
               return releaseBackgroundWaits(context);
             }),
+            // Windows can end Claude before this server and signals neither. Leave the run open so
+            // restart recovery continues it; if the server survives, report the exit as usual.
+            Effect.tap((exit) =>
+              hostPlatform === "win32" &&
+              exit._tag === "Failure" &&
+              isWindowsSessionEndExit(exit.cause)
+                ? Deferred.await(context.stopRequested).pipe(
+                    Effect.timeoutOption(WINDOWS_SESSION_END_GRACE),
+                  )
+                : Effect.void,
+            ),
             Effect.flatMap(
               Effect.fnUntraced(function* (exit: ClaudeQueryStreamExit) {
                 if (exit._tag === "Failure") {
@@ -18662,6 +18691,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               next.add(turnInput.providerTurnId);
               return next;
             });
+            yield* Deferred.succeed(existing.stopRequested, undefined);
             const isClosed = Deferred.isDone(existing.closed).pipe(
               Effect.map((closed) => closed || existing.streamEnded),
             );
