@@ -409,11 +409,17 @@ export const make = Effect.gen(function* () {
           if (detected !== null && !pullRequestMatchesProject(detected, resolvedProject)) {
             return finishBackfill(group);
           }
+          // Links to a moved repository's PR use the name in its URL, not the remote's.
+          const movedRepository =
+            detected !== null &&
+            detected.repositoryKey !== GitManager.pullRequestRepositoryKey(detected.url)
+              ? sourceControlDefinitions.parseChangeRequestUrl(detected.url)?.link.repository
+              : undefined;
           const detectedReference =
             detected !== null && repository !== null
               ? {
                   projectId: project.id,
-                  repository,
+                  repository: movedRepository ?? repository,
                   number: detected.number,
                   url: detected.url,
                 }
