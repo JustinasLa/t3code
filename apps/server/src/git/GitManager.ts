@@ -465,6 +465,17 @@ export function pullRequestRepositoryKey(value: string): string | null {
   return link === undefined ? null : `${link.host}/${link.repository}`;
 }
 
+// Hosting CLIs may target upstream; the PR URL identifies its actual repository. Projects are
+// keyed by their remote, so a same-repo PR keeps that name after a rename or transfer. Without a
+// known remote, a fork's checkout is not marked as one, so only the URL is safe.
+function branchPullRequestRepositoryKey(pr: PullRequestInfo, head: BranchHeadContext) {
+  const urlKey = pullRequestRepositoryKey(pr.url);
+  const remoteKey = head.remoteName === null ? null : head.headRemoteUrlKey;
+  const isSameRepository = !head.isCrossRepository && pr.isCrossRepository === false;
+  const isSameHost = remoteKey?.split("/")[0] === urlKey?.split("/")[0];
+  return isSameRepository && isSameHost ? remoteKey : urlKey;
+}
+
 /** Null when the host did not name the repository the head lives in. */
 function resolveHeadRepositoryNameWithOwner(pullRequest: PullRequestHeadRemoteInfo): string | null {
   return normalizeOptionalString(pullRequest.headRepositoryNameWithOwner);
@@ -595,14 +606,15 @@ export function matchesBranchHeadContext(
     return false;
   }
 
+  // A same-repo PR's head is the repository the host listed it from; the remote URL may
+  // still carry that repository's name or owner from before a rename or transfer.
+  if (!headContext.isCrossRepository && pr.isCrossRepository === false) return true;
+
   const expectedHead = resolveExpectedHeadIdentity(headContext);
   const pullRequestHead = resolvePullRequestHeadIdentity(pr);
-  // A same-repo PR's head is the repository the host listed it from; the remote URL may
-  // still carry that repository's name from before a rename.
-  const isSameRepository = !headContext.isCrossRepository && pr.isCrossRepository === false;
 
   if (expectedHead.repositoryNameWithOwner) {
-    if (pullRequestHead.repositoryNameWithOwner && !isSameRepository) {
+    if (pullRequestHead.repositoryNameWithOwner) {
       if (expectedHead.repositoryNameWithOwner !== pullRequestHead.repositoryNameWithOwner) {
         return false;
       }
@@ -1025,12 +1037,13 @@ export const make = Effect.gen(function* () {
         budget: PR_THREAD_CONTEXT_BYTES,
       });
       // A thread can switch models mid-way, and a fork inherits its ancestors' history; credit
-      // every model behind a turn still visible here. Ancestor runs are best-effort.
+      // every model behind a turn still visible here. Ancestor runs are best-effort,
+      // and one that can't be decoded fails its whole read, so read only the visible ones.
       const visibleRunIds = new Set(visibleItems.flatMap((item) => item.runId ?? []));
       const ancestorRuns = yield* Effect.forEach(
         new Set(visibleItems.flatMap((item) => (item.threadId === threadId ? [] : item.threadId))),
         (ancestorId) =>
-          threads.getThreadRecords(ancestorId, ["runs"]).pipe(
+          threads.getThreadRecords(ancestorId, ["runs"], { runIds: [...visibleRunIds] }).pipe(
             Effect.map((records) => records.runs),
             Effect.orElseSucceed(() => []),
           ),
@@ -4229,8 +4242,7 @@ export const make = Effect.gen(function* () {
       closedAt: latest.closedAt ?? null,
       mergedAt: latest.mergedAt ?? null,
       headSha: latest.headSha ?? null,
-      // Hosting CLIs may target upstream; the PR URL identifies its actual repository.
-      repositoryKey: pullRequestRepositoryKey(latest.url),
+      repositoryKey: branchPullRequestRepositoryKey(latest, cached.headContext),
     };
   }, withBranchPullRequestGitReads);
 

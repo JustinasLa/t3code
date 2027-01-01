@@ -1221,6 +1221,42 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     }),
   );
 
+  it.effect("branch PR lookup finds a PR after its repository moved to another owner", () =>
+    Effect.gen(function* () {
+      const repoDir = yield* makeTempDir("t3code-git-manager-");
+      yield* initRepo(repoDir);
+      const branch = "feature/moved";
+      yield* runGit(repoDir, ["remote", "add", "origin", "https://github.com/old-owner/repo.git"]);
+      yield* runGit(repoDir, ["checkout", "-b", branch]);
+      yield* runGit(repoDir, ["update-ref", `refs/remotes/origin/${branch}`, "HEAD"]);
+      yield* runGit(repoDir, ["branch", `--set-upstream-to=origin/${branch}`]);
+      const pullRequest = (number: number, owner: string, isCrossRepository: boolean) => ({
+        number,
+        title: "Moved",
+        url: `https://github.com/new-owner/repo/pull/${number}`,
+        baseRefName: "main",
+        headRefName: branch,
+        state: "open" as const,
+        isCrossRepository,
+        headRepositoryNameWithOwner: `${owner}/repo`,
+        headRepositoryOwnerLogin: owner,
+      });
+      const { manager } = yield* makeManager({
+        providerScenario: {
+          prListSequence: [
+            [pullRequest(8, "someone-else", true), pullRequest(7, "new-owner", false)],
+          ],
+        },
+      });
+
+      // The key keeps the remote's name, which the project is matched by.
+      expect(yield* manager.branchPullRequest({ cwd: repoDir, branch })).toMatchObject({
+        number: 7,
+        repositoryKey: "github.com/old-owner/repo",
+      });
+    }),
+  );
+
   it.effect("branch PR lookup uses the saved name after the local branch is deleted", () =>
     Effect.gen(function* () {
       const repoDir = yield* makeTempDir("t3code-git-manager-");
@@ -3546,6 +3582,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
   const seedPrThread = Effect.fnUntraced(function* (input: {
     readonly threadId: ThreadId;
     readonly worktreePath: string;
+    readonly forkedFrom?: { readonly threadId: ThreadId; readonly runId: RunId };
     readonly runs: ReadonlyArray<{
       readonly modelSelection: ModelSelection;
       readonly text: string;
@@ -3575,8 +3612,15 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         branch: null,
         worktreePath: input.worktreePath,
         activeProviderThreadId: null,
-        lineage: { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId },
-        forkedFrom: null,
+        lineage:
+          input.forkedFrom === undefined
+            ? { parentThreadId: null, relationshipToParent: null, rootThreadId: threadId }
+            : {
+                parentThreadId: input.forkedFrom.threadId,
+                relationshipToParent: "fork",
+                rootThreadId: input.forkedFrom.threadId,
+              },
+        forkedFrom: input.forkedFrom === undefined ? null : { type: "run", ...input.forkedFrom },
         createdAt,
         updatedAt: createdAt,
         archivedAt: null,
@@ -3653,7 +3697,7 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
     ) => Effect.Effect<
       void,
       ProjectionStore.ProjectionStoreV2Error,
-      ProjectionStore.ProjectionStoreV2
+      ProjectionStore.ProjectionStoreV2 | SqlClient.SqlClient
     >,
     threadId: ThreadId,
   ) {
@@ -3693,37 +3737,66 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
   it.effect("create_pr tells the writer which model and harness made the change", () =>
     Effect.gen(function* () {
       const threadId = ThreadId.make("thread:pr-thread-model");
+      const parentId = ThreadId.make("thread:pr-thread-model-parent");
       const instanceId = claudeWorkProvider.instanceId;
       const prompt = yield* createPrPrompt(
         (worktreePath) =>
-          seedPrThread({
-            threadId,
-            worktreePath,
-            runs: [
-              {
-                modelSelection: { instanceId, model: "claude-opus-5-5" },
-                text: "Add the thread model file",
-              },
-              {
-                modelSelection: { instanceId, model: "claude-haiku-5-5" },
-                text: "Undo that",
-                status: "rolled_back",
-              },
-              {
-                modelSelection: {
-                  instanceId: ProviderInstanceId.make("claude_removed"),
-                  model: "claude-sonnet-5-5",
+          Effect.gen(function* () {
+            const codex = ProviderInstanceId.make("codex");
+            yield* seedPrThread({
+              threadId: parentId,
+              worktreePath,
+              runs: [
+                {
+                  modelSelection: { instanceId: codex, model: "gpt-6.1-terra" },
+                  text: "Plan the thread model file",
                 },
-                text: "Polish the file",
-              },
-            ],
+                {
+                  modelSelection: { instanceId: codex, model: "gpt-6.1-sol" },
+                  text: "Work continued after the fork",
+                },
+              ],
+            });
+            yield* seedPrThread({
+              threadId,
+              worktreePath,
+              forkedFrom: { threadId: parentId, runId: RunId.make(`run:${parentId}:1`) },
+              runs: [
+                {
+                  modelSelection: { instanceId, model: "claude-opus-5-5" },
+                  text: "Add the thread model file",
+                },
+                {
+                  modelSelection: { instanceId, model: "claude-haiku-5-5" },
+                  text: "Undo that",
+                  status: "rolled_back",
+                },
+                {
+                  modelSelection: {
+                    instanceId: ProviderInstanceId.make("claude_removed"),
+                    model: "claude-sonnet-5-5",
+                  },
+                  text: "Polish the file",
+                },
+              ],
+            });
+            const sql = yield* SqlClient.SqlClient;
+            yield* sql`
+              UPDATE orchestration_v2_projection_runs SET payload_json = '{}'
+              WHERE run_id = ${RunId.make(`run:${parentId}:2`)}
+            `.pipe(Effect.orDie);
           }),
         threadId,
       );
 
       expect(prompt).toContain("Add the thread model file");
-      expect(prompt).toContain('- model "claude-opus-5-5", harness Claude\n');
-      expect(prompt).toContain('- model "claude-sonnet-5-5", harness unknown\n');
+      expect(prompt).toContain("Plan the thread model file");
+      expect(prompt).not.toContain("Work continued after the fork");
+      expect(prompt.split("\n").filter((line) => line.startsWith("- model "))).toEqual([
+        '- model "claude-opus-5-5", harness Claude',
+        '- model "claude-sonnet-5-5", harness unknown',
+        '- model "gpt-6.1-terra", harness Codex',
+      ]);
       expect(prompt).not.toContain("Work account");
       expect(prompt).not.toContain("claude_removed");
       expect(prompt).not.toContain("claude-haiku-5-5");
